@@ -575,12 +575,17 @@ def process_file(xml_path: str, output_path: str = None):
 def run_api(host: str = "0.0.0.0", port: int = 5000):
     try:
         from flask import Flask, request, Response, jsonify
-    except ImportError:
-        print("Flask not installed. Run: pip install flask", file=sys.stderr)
+        import requests as req_lib
+    except ImportError as e:
+        print(f"Missing dependency: {e}. Run: pip install flask requests", file=sys.stderr)
         sys.exit(1)
 
+    GOTENBERG_URL = os.environ.get(
+        "GOTENBERG_URL", "http://localhost:3000"
+    ).rstrip("/")
+
     app = Flask(__name__)
-    app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB
+    app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50 MB
 
     def _xml_to_pdf_bytes(xml_bytes: bytes) -> bytes:
         import tempfile
@@ -592,8 +597,19 @@ def run_api(host: str = "0.0.0.0", port: int = 5000):
         finally:
             os.unlink(tmp_path)
 
-    @app.route("/convert", methods=["POST"])
-    def convert():
+    def _docx_to_pdf_bytes(docx_bytes: bytes, filename: str) -> bytes:
+        resp = req_lib.post(
+            f"{GOTENBERG_URL}/forms/libreoffice/convert",
+            files={"files": (filename, docx_bytes)},
+            timeout=60,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"Gotenberg error {resp.status_code}: {resp.text[:200]}")
+        return resp.content
+
+    # ── POST /convert-xml ──────────────────────────────────────────────────────
+    @app.route("/convert-xml", methods=["POST"])
+    def convert_xml():
         if "file" in request.files:
             xml_bytes = request.files["file"].read()
         elif request.content_type and "xml" in request.content_type:
@@ -611,17 +627,42 @@ def run_api(host: str = "0.0.0.0", port: int = 5000):
         except Exception as e:
             return jsonify({"error": str(e)}), 500
 
-        return Response(
-            pdf_bytes,
-            mimetype="application/pdf",
-            headers={"Content-Disposition": "attachment; filename=invoice.pdf"},
-        )
+        return Response(pdf_bytes, mimetype="application/pdf",
+                        headers={"Content-Disposition": "attachment; filename=invoice.pdf"})
 
+    # ── POST /convert-docx ─────────────────────────────────────────────────────
+    @app.route("/convert-docx", methods=["POST"])
+    def convert_docx():
+        if "file" not in request.files:
+            return jsonify({"error": "Send DOCX as multipart field 'file'"}), 400
+
+        f = request.files["file"]
+        docx_bytes = f.read()
+        if not docx_bytes:
+            return jsonify({"error": "Empty file"}), 400
+
+        try:
+            pdf_bytes = _docx_to_pdf_bytes(docx_bytes, f.filename or "document.docx")
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+        pdf_name = os.path.splitext(f.filename or "document")[0] + ".pdf"
+        return Response(pdf_bytes, mimetype="application/pdf",
+                        headers={"Content-Disposition": f"attachment; filename={pdf_name}"})
+
+    # ── GET /health ────────────────────────────────────────────────────────────
     @app.route("/health", methods=["GET"])
     def health():
-        return jsonify({"status": "ok"})
+        gotenberg_ok = False
+        try:
+            r = req_lib.get(f"{GOTENBERG_URL}/health", timeout=3)
+            gotenberg_ok = r.status_code == 200
+        except Exception:
+            pass
+        return jsonify({"status": "ok", "gotenberg": gotenberg_ok})
 
-    print(f"Peppol API running on http://{host}:{port}")
+    print(f"API running on http://{host}:{port}")
+    print(f"Gotenberg URL : {GOTENBERG_URL}")
     app.run(host=host, port=port)
 
 
